@@ -548,7 +548,14 @@ elif page == "3. SPS 反制工具量化推演沙盘":
             st.info("请在左侧至少选择一项 SPS 反制工具，然后点击【执行量化推演】。")
         else:
             aves_sorted = sorted(
-                [(t, float(emp_dict[t]["ave"]), float(emp_dict[t]["import_elasticity"])) for t in sim_tools],
+                [
+                    (
+                        t,
+                        float(emp_dict[t].get("ave", 0.0)),
+                        float(emp_dict[t].get("elast", 0.0))
+                    )
+                    for t in sim_tools
+                ],
                 key=lambda x: x[1],
                 reverse=True
             )
@@ -570,7 +577,7 @@ elif page == "3. SPS 反制工具量化推演沙盘":
 
             base_sum_ave = sum(weighted_aves)
             combined_ave = base_sum_ave * sim_intensity
-            avg_elast = float(np.mean([abs(float(emp_dict[t]["elast"])) for t in sim_tools]))
+            avg_elast = float(np.mean([abs(float(emp_dict[t].get("elast", 0.0))) for t in sim_tools]))
 
             raw_drop_pct = min(92.0, (combined_ave / 100.0) * avg_elast * 68.0)
             trade_loss_usd = sim_base_trade * (raw_drop_pct / 100.0)
