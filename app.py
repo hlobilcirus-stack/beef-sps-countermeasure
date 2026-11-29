@@ -429,15 +429,81 @@ elif page == "3. SPS 反制工具量化推演沙盘":
     st.title("⚖️ 牛肉贸易摩擦 SPS 反制工具量化评估与推演沙盘")
     st.markdown("基于知识图谱实证参数（Kee et al. / Fontagné et al. AVE 基准）与 Armington 局部均衡替代弹性进行反制效果模拟。")
 
+    # 常见国家中英文/代码对照，用于从图谱全库选国时准确剔除自身
+    country_alias_lookup = {
+        "美国": ["美国", "USA", "UNITED STATES", "UNITED STATES OF AMERICA"],
+        "澳大利亚": ["澳大利亚", "AUS", "AUSTRALIA"],
+        "欧盟": ["欧盟", "EUR", "EUROPEAN UNION", "EUROPEAN"],
+        "巴西": ["巴西", "BRA", "BRAZIL"],
+        "加拿大": ["加拿大", "CAN", "CANADA"],
+        "阿根廷": ["阿根廷", "ARG", "ARGENTINA"],
+        "乌拉圭": ["乌拉圭", "URY", "URUGUAY"],
+        "新西兰": ["新西兰", "NZL", "NEW ZEALAND"],
+        "俄罗斯": ["俄罗斯", "RUS", "RUSSIA", "RUSSIAN", "RUSSIAN FEDERATION"],
+        "日本": ["日本", "JPN", "JAPAN"],
+        "韩国": ["韩国", "KOR", "KOREA", "REPUBLIC OF KOREA"],
+        "智利": ["智利", "CHL", "CHILE"],
+        "玻利维亚": ["玻利维亚", "BOL", "BOLIVIA"],
+        "中国": ["中国", "CHN", "CHINA"],
+        "英国": ["英国", "GBR", "UNITED KINGDOM"],
+        "墨西哥": ["墨西哥", "MEX", "MEXICO"],
+        "印度": ["印度", "IND", "INDIA"],
+        "泰国": ["泰国", "THA", "THAILAND"]
+    }
+
     col_cfg, col_res = st.columns([1, 1.35])
 
     with col_cfg:
         st.subheader("1. 设定反制情景参数")
-        target_country = st.selectbox(
+        country_defaults = {
+            "美国 (USA)": 16.5,
+            "澳大利亚 (AUS)": 18.0,
+            "欧盟 (EUR)": 4.5,
+            "巴西 (BRA)": 58.0,
+            "加拿大 (CAN)": 3.5,
+            "阿根廷 (ARG)": 22.0,
+            "乌拉圭 (URY)": 12.5,
+            "新西兰 (NZL)": 9.5,
+            "俄罗斯 (RUS)": 2.0,
+            "从图谱全库国家中选择": 5.0,
+            "其他自定义供应国": 5.0
+        }
+        selected_preset = st.selectbox(
             "选择拟反制目标供应国",
-            ["美国 (USA)", "澳大利亚 (AUS)", "欧盟 (EUR)", "巴西 (BRA)", "加拿大 (CAN)"]
+            list(country_defaults.keys())
         )
-        base_trade = st.number_input("基准年自该国牛肉进口额（亿美元）", min_value=0.5, max_value=200.0, value=16.5, step=0.5)
+
+        if selected_preset == "从图谱全库国家中选择":
+            raw_c_rows = run_cypher("MATCH (c:Country) RETURN DISTINCT c.iso3 AS name")
+            ignore_prefixes = {
+                "Republic of", "Islamic Republic of", "Democratic Republic of the",
+                "Plurinational State of", "Bolivarian Republic of"
+            }
+            db_c_list = sorted({
+                p.strip()
+                for r in raw_c_rows if r.get("name")
+                for p in str(r["name"]).split(",")
+                if p.strip()
+                and p.strip() not in ignore_prefixes
+                and len(p.strip()) >= 2
+                and "WTO成员" not in p
+            })
+            target_country = st.selectbox(
+                "选择图谱中的国家/地区",
+                db_c_list if db_c_list else ["Chile"]
+            )
+        elif selected_preset == "其他自定义供应国":
+            target_country = st.text_input("输入自定义目标供应国/地区名称", value="智利 (CHL)")
+        else:
+            target_country = selected_preset
+
+        base_trade = st.number_input(
+            "基准年自该国牛肉进口额（亿美元）",
+            min_value=0.1,
+            max_value=200.0,
+            value=float(country_defaults[selected_preset]),
+            step=0.5
+        )
 
         emp_rows = run_cypher("""
             MATCH (cat:Measure_Category)-[:HAS_ELASTICITY]->(emp:Empirical_Elasticity)
@@ -488,6 +554,7 @@ elif page == "3. SPS 反制工具量化推演沙盘":
 
             st.info(f"**WTO 合规与争端触发风险研判**：{risk_label}\n\n**政策执行与合规提示**：{compliance_tip}")
 
+            # 3. 进口缺口第三方供应链转移分配测算（自动剔除目标国自身并归一化）
             st.markdown(f"#### 3. 进口缺口第三方供应链转移分配测算（预计分流 {int(diversion_rate*100)}% 缺口）")
             diversion_total = trade_loss_usd * diversion_rate
             shares = {
@@ -497,7 +564,31 @@ elif page == "3. SPS 反制工具量化推演沙盘":
                 "新西兰 (NZL)": 0.12,
                 "其他供应国": 0.08
             }
-            active_shares = {k: v for k, v in shares.items() if k != target_country}
+
+            target_upper = target_country.strip().upper()
+            excluded_tokens = {target_upper}
+            if "(" in target_upper and ")" in target_upper:
+                excluded_tokens.add(target_upper.split("(")[-1].replace(")", "").strip())
+            excluded_tokens.add(target_upper.split(" ")[0].strip())
+            for _, aliases in country_alias_lookup.items():
+                upper_aliases = {a.upper() for a in aliases}
+                if target_upper in upper_aliases or any(tok and tok in upper_aliases for tok in excluded_tokens):
+                    excluded_tokens.update(upper_aliases)
+
+            active_shares = {}
+            for k, v in shares.items():
+                k_upper = k.upper()
+                k_head = k.split(" ")[0].strip().upper()
+                k_code = k.split("(")[-1].replace(")", "").strip().upper() if "(" in k else ""
+                is_self = (
+                    k_upper in excluded_tokens
+                    or (k_head and k_head in excluded_tokens)
+                    or (k_code and k_code in excluded_tokens)
+                    or any(len(tok) >= 3 and tok in k_upper for tok in excluded_tokens)
+                )
+                if not is_self:
+                    active_shares[k] = v
+
             share_sum = sum(active_shares.values())
             norm_shares = {k: (v / share_sum if share_sum > 0 else 0.0) for k, v in active_shares.items()}
 
