@@ -429,7 +429,6 @@ elif page == "3. SPS 反制工具量化推演沙盘":
     st.title("⚖️ 牛肉贸易摩擦 SPS 反制工具量化评估与推演沙盘")
     st.markdown("基于知识图谱实证参数（Kee et al. / Fontagné et al. AVE 基准）与 Armington 局部均衡替代弹性进行反制效果模拟。")
 
-    # 常见国家中英文/代码对照，用于从图谱全库选国时准确剔除自身
     country_alias_lookup = {
         "美国": ["美国", "USA", "UNITED STATES", "UNITED STATES OF AMERICA"],
         "澳大利亚": ["澳大利亚", "AUS", "AUSTRALIA"],
@@ -523,21 +522,61 @@ elif page == "3. SPS 反制工具量化推演沙盘":
         intensity = st.slider("执法严格度系数（1.0 = 常规标准，1.5 = 顶格口岸严查/暂停准入）", 0.6, 1.5, 1.1, 0.1)
         diversion_rate = st.slider("进口缺口第三方分流比例（%）", 50, 100, 85, 5) / 100.0
 
+        run_sim_clicked = st.button("🚀 执行量化推演", type="primary", use_container_width=True)
+
+    if run_sim_clicked or "sandbox_sim_payload" not in st.session_state:
+        st.session_state["sandbox_sim_payload"] = {
+            "target_country": target_country,
+            "base_trade": float(base_trade),
+            "selected_tools": list(selected_tools),
+            "intensity": float(intensity),
+            "diversion_rate": float(diversion_rate)
+        }
+
+    sim = st.session_state["sandbox_sim_payload"]
+    sim_country = sim["target_country"]
+    sim_base_trade = sim["base_trade"]
+    sim_tools = sim["selected_tools"]
+    sim_intensity = sim["intensity"]
+    sim_div_rate = sim["diversion_rate"]
+
     with col_res:
         st.subheader("2. 量化推演评估结果")
-        if not selected_tools:
-            st.info("请在左侧至少选择一项 SPS 反制工具以启动推演。")
+        st.caption(f"当前推演目标：**{sim_country}**｜基准进口额：**{sim_base_trade:.2f} 亿美元**｜执法系数：**{sim_intensity:.2f}**｜分流比例：**{int(sim_div_rate*100)}%**")
+
+        if not sim_tools:
+            st.info("请在左侧至少选择一项 SPS 反制工具，然后点击【执行量化推演】。")
         else:
-            aves_sorted = sorted([(t, float(emp_dict[t]["ave"])) for t in selected_tools], key=lambda x: x[1], reverse=True)
-            weighted_aves = [a * (0.65 ** idx) for idx, (_, a) in enumerate(aves_sorted)]
-            combined_ave = sum(weighted_aves) * intensity
-            avg_elast = float(np.mean([abs(float(emp_dict[t]["elast"])) for t in selected_tools]))
+            aves_sorted = sorted(
+                [(t, float(emp_dict[t]["ave"]), float(emp_dict[t]["import_elasticity"])) for t in sim_tools],
+                key=lambda x: x[1],
+                reverse=True
+            )
+            tool_detail_rows = []
+            weighted_aves = []
+            for idx, (t_name, raw_ave, raw_elast) in enumerate(aves_sorted):
+                decay_w = 0.65 ** idx
+                w_ave = raw_ave * decay_w
+                weighted_aves.append(w_ave)
+                tool_detail_rows.append({
+                    "排序": idx + 1,
+                    "反制工具": t_name,
+                    "基准实证AVE (%)": round(raw_ave, 2),
+                    "边际递减权重 (0.65^(i-1))": round(decay_w, 4),
+                    "加权后AVE (%)": round(w_ave, 2),
+                    "原始进口价格弹性": round(raw_elast, 3),
+                    "绝对价格弹性": round(abs(raw_elast), 3)
+                })
+
+            base_sum_ave = sum(weighted_aves)
+            combined_ave = base_sum_ave * sim_intensity
+            avg_elast = float(np.mean([abs(float(emp_dict[t]["elast"])) for t in sim_tools]))
 
             raw_drop_pct = min(92.0, (combined_ave / 100.0) * avg_elast * 68.0)
-            trade_loss_usd = base_trade * (raw_drop_pct / 100.0)
-            remaining_usd = max(0.0, base_trade - trade_loss_usd)
+            trade_loss_usd = sim_base_trade * (raw_drop_pct / 100.0)
+            remaining_usd = max(0.0, sim_base_trade - trade_loss_usd)
 
-            if combined_ave >= 55 or ("疫病检疫" in selected_tools and intensity >= 1.2):
+            if combined_ave >= 55 or ("疫病检疫" in sim_tools and sim_intensity >= 1.2):
                 risk_label = "🔴 高风险（极易触发 WTO STC 特别贸易关注或 DSB 专家组磋商）"
                 compliance_tip = "建议配套疫病流行病学风险评估报告、分区管理科学依据及过渡期安排，降低被认定为隐蔽贸易限制的风险。"
             elif combined_ave >= 30:
@@ -554,9 +593,28 @@ elif page == "3. SPS 反制工具量化推演沙盘":
 
             st.info(f"**WTO 合规与争端触发风险研判**：{risk_label}\n\n**政策执行与合规提示**：{compliance_tip}")
 
-            # 3. 进口缺口第三方供应链转移分配测算（自动剔除目标国自身并归一化）
-            st.markdown(f"#### 3. 进口缺口第三方供应链转移分配测算（预计分流 {int(diversion_rate*100)}% 缺口）")
-            diversion_total = trade_loss_usd * diversion_rate
+            # 3. 具体计算参数明细
+            st.markdown("#### 3. 具体计算参数与中间过程明细")
+            st.dataframe(pd.DataFrame(tool_detail_rows), width="stretch", hide_index=True)
+
+            summary_calc_df = pd.DataFrame([{
+                "目标供应国": sim_country,
+                "基准进口额 (亿美元)": round(sim_base_trade, 2),
+                "未乘执法系数加权AVE (%)": round(base_sum_ave, 2),
+                "执法严格度系数 (λ)": round(sim_intensity, 2),
+                "综合等效关税率AVE (%)": round(combined_ave, 2),
+                "平均绝对进口价格弹性": round(avg_elast, 3),
+                "降幅缩放系数": 68.0,
+                "降幅封顶上限 (%)": 92.0,
+                "预期双边进口降幅 (%)": round(raw_drop_pct, 2),
+                "预期贸易损失 (亿美元)": round(trade_loss_usd, 2),
+                "反制后留存进口额 (亿美元)": round(remaining_usd, 2)
+            }])
+            st.dataframe(summary_calc_df, width="stretch", hide_index=True)
+
+            # 4. 进口缺口第三方供应链转移分配测算
+            st.markdown(f"#### 4. 进口缺口第三方供应链转移分配测算（预计分流 {int(sim_div_rate*100)}% 缺口）")
+            diversion_total = trade_loss_usd * sim_div_rate
             shares = {
                 "巴西 (BRA)": 0.42,
                 "阿根廷 (ARG)": 0.22,
@@ -565,7 +623,7 @@ elif page == "3. SPS 反制工具量化推演沙盘":
                 "其他供应国": 0.08
             }
 
-            target_upper = target_country.strip().upper()
+            target_upper = sim_country.strip().upper()
             excluded_tokens = {target_upper}
             if "(" in target_upper and ")" in target_upper:
                 excluded_tokens.add(target_upper.split("(")[-1].replace(")", "").strip())
@@ -602,19 +660,19 @@ elif page == "3. SPS 反制工具量化推演沙盘":
             ])
             st.dataframe(df_div, width="stretch", hide_index=True)
 
-            st.markdown("#### 4. 执法严格度敏感性情景对比")
-            base_sum_ave = sum(weighted_aves)
+            # 5. 执法严格度敏感性情景对比
+            st.markdown("#### 5. 执法严格度敏感性情景对比")
             sens_rows = []
             for coeff in [0.8, 1.0, 1.2, 1.4]:
                 s_ave = base_sum_ave * coeff
                 s_drop = min(92.0, (s_ave / 100.0) * avg_elast * 68.0)
-                s_loss = base_trade * (s_drop / 100.0)
+                s_loss = sim_base_trade * (s_drop / 100.0)
                 sens_rows.append({
                     "执法严格度系数": coeff,
                     "综合AVE (%)": round(s_ave, 1),
                     "预期进口降幅 (%)": round(s_drop, 1),
                     "贸易损失额 (亿美元)": round(s_loss, 2),
-                    "预期留存进口额 (亿美元)": round(max(0.0, base_trade - s_loss), 2)
+                    "预期留存进口额 (亿美元)": round(max(0.0, sim_base_trade - s_loss), 2)
                 })
             df_sens = pd.DataFrame(sens_rows)
             st.dataframe(df_sens, width="stretch", hide_index=True)
@@ -625,11 +683,11 @@ elif page == "3. SPS 反制工具量化推演沙盘":
             )
 
             export_summary = pd.DataFrame([{
-                "目标反制供应国": target_country,
-                "基准进口额_亿美元": base_trade,
-                "组合反制工具": " + ".join(selected_tools),
-                "执法严格度系数": intensity,
-                "第三方分流比例": diversion_rate,
+                "目标反制供应国": sim_country,
+                "基准进口额_亿美元": sim_base_trade,
+                "组合反制工具": " + ".join(sim_tools),
+                "执法严格度系数": sim_intensity,
+                "第三方分流比例": sim_div_rate,
                 "综合等效关税率_AVE_pct": round(combined_ave, 2),
                 "平均绝对进口价格弹性": round(avg_elast, 3),
                 "预期双边进口降幅_pct": round(raw_drop_pct, 2),
@@ -671,38 +729,4 @@ elif page == "3. SPS 反制工具量化推演沙盘":
             {
                 "参数名称": "边际递减叠加权重",
                 "当前设定值 / 规则": "按 AVE 降序后第 i 项权重为 0.65^(i-1)",
-                "所属环节": "综合 AVE 计算",
-                "设定依据与经济含义": "刻画多道检疫/认证程序在企业合规与口岸查验间的成本重叠与边际递减，防止简单相加虚高"
-            },
-            {
-                "参数名称": "执法严格度系数 (λ)",
-                "当前设定值 / 规则": "滑块 0.6–1.5（默认 1.1；敏感性取 0.8/1.0/1.2/1.4）",
-                "所属环节": "综合 AVE 调节",
-                "设定依据与经济含义": "模拟口岸抽检频次与准入执行松紧度变化（1.0 为常规基准，>1.0 为强化严查，<1.0 为宽松执行）"
-            },
-            {
-                "参数名称": "贸易降幅缩放校准系数",
-                "当前设定值 / 规则": "68.0（配合综合 AVE/100 × 平均弹性使用）",
-                "所属环节": "预期进口降幅测算",
-                "设定依据与经济含义": "将弹性传导乘积映射对齐至图谱实证短期贸易抑制率基准量级，用于情景对比模拟"
-            },
-            {
-                "参数名称": "贸易降幅封顶上限",
-                "当前设定值 / 规则": "92.0%",
-                "所属环节": "预期进口降幅测算",
-                "设定依据与经济含义": "边界约束规则，防止极端高壁垒组合下出现超过 100% 的失真降幅"
-            },
-            {
-                "参数名称": "WTO 争端风险判定阈值",
-                "当前设定值 / 规则": "高风险：AVE>=55 或（疫病检疫且 λ>=1.2）；中风险：30–55；低风险：<30",
-                "所属环节": "合规与风险研判",
-                "设定依据与经济含义": "综合等效壁垒高度与高敏感疫病检疫措施，分级预警触发 WTO STC 或 DSB 磋商风险"
-            },
-            {
-                "参数名称": "第三方分流比例与初始权重",
-                "当前设定值 / 规则": "分流比例默认 85%；初始权重 BRA 42%、ARG 22%、URY 16%、NZL 12%、其他 8%",
-                "所属环节": "供应链转移分配",
-                "设定依据与经济含义": "结合主要牛肉供应国供给能力设定初始分配结构，剔除目标国自身后归一化至 100%"
-            }
-        ])
-        st.dataframe(param_doc_df, width="stretch", hide_index=True)
+                "所属环节": "综合 AVE
